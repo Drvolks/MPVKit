@@ -171,6 +171,10 @@ public final class MPVPixelBufferBridge: NSObject, @unchecked Sendable {
         presentationTimeStamp: CMTime,
         displayImmediately: Bool
     ) -> CMSampleBuffer? {
+        // VideoToolbox attaches its own color space to the frames it decodes. The layer would use it
+        // instead of the color keys set by vo_pixelbuffer, and show SDR video in BT.2020 too light.
+        CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferCGColorSpaceKey)
+
         var format: CMVideoFormatDescription?
         let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
