@@ -1,0 +1,137 @@
+diff --git forkSrcPrefix/video/out/vo_pixelbuffer.c forkDstPrefix/video/out/vo_pixelbuffer.c
+--- forkSrcPrefix/video/out/vo_pixelbuffer.c
++++ forkDstPrefix/video/out/vo_pixelbuffer.c
+@@ -35,8 +35,11 @@
+ #include <CoreVideo/CoreVideo.h>
+ #include <CoreMedia/CoreMedia.h>
+ 
++#include <libavutil/hwcontext.h>
++
+ #include "common/msg.h"
+ #include "vo.h"
++#include "video/hwdec.h"
+ #include "video/mp_image.h"
+ #include "video/img_format.h"
+ #include "video/csputils.h"
+@@ -72,9 +75,16 @@ struct priv {
+     // Subtitles / OSD: drawn by mpv onto a copy of the frame, only while there
+     // is something to show (the zero-copy path stays zero-copy otherwise).
+     struct mp_draw_sub_cache *osd_cache;
++    struct mp_image_params osd_params;  // what osd_cache was last drawn for
++    int64_t osd_change_id;
+     CVPixelBufferPoolRef pool;
+     OSType pool_fmt;
+     int pool_w, pool_h;
++
++    // VideoToolbox device handed to the decoder. Without it mpv cannot use the
++    // native "videotoolbox" hwdec and falls back to "videotoolbox-copy", which
++    // copies every decoded frame to RAM with the CPU.
++    struct mp_hwdec_ctx hwctx;
+ };
+ 
+ static int query_format(struct vo *vo, int format)
+@@ -382,7 +392,8 @@ static CVPixelBufferRef copy_pixelbuffer(struct vo *vo, CVPixelBufferRef src)
+     OSType fmt = CVPixelBufferGetPixelFormatType(src);
+     if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+         fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+-        fmt != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
++        fmt != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
++        fmt != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+         return NULL;
+ 
+     int w = (int)CVPixelBufferGetWidth(src);
+@@ -519,6 +530,7 @@ static void draw_subtitles(struct vo *vo, CVPixelBufferRef pb, struct mp_image *
+         fmt = IMGFMT_NV12;
+         break;
+     case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
++    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+         fmt = IMGFMT_P010;
+         break;
+     default:
+@@ -528,8 +540,16 @@ static void draw_subtitles(struct vo *vo, CVPixelBufferRef pb, struct mp_image *
+     struct mp_image dst = {0};
+     mp_image_setfmt(&dst, fmt);
+     mp_image_set_size(&dst, (int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
++    // mp_draw_sub_bitmaps() keeps the converted subtitle as long as these params do not
++    // change, and compares them with a copy completed by mp_image_params_guess_csp(): pass
++    // them already completed, without per-frame metadata, or it redoes everything (clears a
++    // full-size RGBA image, rescales, converts) for every frame.
+     dst.params.color = frame_img->params.color;
++    dst.params.color.hdr = (struct pl_hdr_metadata){0};
+     dst.params.repr = frame_img->params.repr;
++    dst.params.repr.dovi = NULL;
++    dst.params.chroma_location = frame_img->params.chroma_location;
++    mp_image_params_guess_csp(&dst.params);
+     for (int i = 0; i < 2; i++) {
+         dst.planes[i] = CVPixelBufferGetBaseAddressOfPlane(pb, i);
+         dst.stride[i] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, i);
+@@ -538,8 +558,14 @@ static void draw_subtitles(struct vo *vo, CVPixelBufferRef pb, struct mp_image *
+     if (!p->osd_cache)
+         p->osd_cache = mp_draw_sub_alloc(p, vo->global);
+ 
++    // The bitmaps are only read when something changed: no need to tone map them otherwise.
++    bool changed = p->osd_change_id != sbs->change_id ||
++                   !mp_image_params_equal(&p->osd_params, &dst.params);
++    p->osd_change_id = sbs->change_id;
++    p->osd_params = dst.params;
++
+     uint8_t lut[256];
+-    bool hdr = subtitle_tone_lut(&frame_img->params, lut);
++    bool hdr = changed && subtitle_tone_lut(&frame_img->params, lut);
+     struct sub_bitmap_list *list = hdr ? tone_mapped_copy(sbs, lut) : sbs;
+     if (!mp_draw_sub_bitmaps(p->osd_cache, &dst, list))
+         MP_WARN(vo, "pixelbuffer: failed to draw subtitles\n");
+@@ -604,6 +630,17 @@ static void flip_page(struct vo *vo)
+     // No-op: AVSampleBufferDisplayLayer handles display timing
+ }
+ 
++// VideoToolbox frames shown without a copy: 4:2:0 in 8 and 10 bits, which
++// draw_subtitles() can draw on. mpv converts the others (4:2:2, 4:4:4) to these.
++static const int native_formats[] = {IMGFMT_NV12, IMGFMT_P010, 0};
++
++// mpv ignores the list above unless it can ask for a hardware filter to do that
++// conversion. There is none: it then converts in RAM, as with videotoolbox-copy.
++static struct mp_conversion_filter *no_conversion_filter(int imgfmt)
++{
++    return NULL;
++}
++
+ static int preinit(struct vo *vo)
+ {
+     if (!g_frame_cb) {
+@@ -611,12 +648,35 @@ static int preinit(struct vo *vo)
+                "Call mpv_pixelbuffer_set_callbacks() before mpv_initialize().\n");
+         return -1;
+     }
++
++    struct priv *p = vo->priv;
++    vo->hwdec_devs = hwdec_devices_create();
++    p->hwctx = (struct mp_hwdec_ctx){
++        .driver_name = "videotoolbox",
++        .hw_imgfmt = IMGFMT_VIDEOTOOLBOX,
++        .supported_formats = native_formats,
++        .get_conversion_filter = no_conversion_filter,
++    };
++    int ret = av_hwdevice_ctx_create(&p->hwctx.av_device_ref,
++                                     AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0);
++    if (ret < 0) {
++        // Not fatal: the decoder falls back to videotoolbox-copy or software.
++        MP_WARN(vo, "pixelbuffer: no VideoToolbox device: %s\n", av_err2str(ret));
++    } else {
++        hwdec_devices_add(vo->hwdec_devs, &p->hwctx);
++    }
+     return 0;
+ }
+ 
+ static void uninit(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    if (vo->hwdec_devs) {
++        hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
++        hwdec_devices_destroy(vo->hwdec_devs);
++        vo->hwdec_devs = NULL;
++    }
++    av_buffer_unref(&p->hwctx.av_device_ref);
+     if (p->pool) {
+         CVPixelBufferPoolRelease(p->pool);
+         p->pool = NULL;

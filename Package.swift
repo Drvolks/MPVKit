@@ -316,8 +316,7 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/Drvolks/MPVKit/releases/download/0.42.0-drvolks.3/Libmpv.xcframework.zip",
-            checksum: "5c55032d154b0e97d66636b09793d573b1dacda4ad60b921d7d28e6835462975"
+            path: "Binaries/Libmpv.xcframework"  // in the repository: Gitea asks for a login to download release files
         ),
         //AUTO_GENERATE_TARGETS_END//
     ]
