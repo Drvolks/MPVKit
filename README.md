@@ -70,7 +70,7 @@ A Swift library that bridges `vo_pixelbuffer` to `AVSampleBufferDisplayLayer` an
 gitea@gitea.drvolks.dev:drvolks/MPVKit.git
 ```
 
-Use an exact version, e.g. `0.42.0-drvolks.4` (mpv v0.42.0, FFmpeg n9.0.2).
+Use an exact version, e.g. `0.42.0-drvolks.5` (mpv v0.42.0, FFmpeg n9.0.2).
 
 Versions are published on Gitea since `0.42.0-drvolks.4`. Gitea asks for a login to download a release file, which every Mac that builds an app would need, so `Libmpv.xcframework` is committed in `Binaries/`: access to the repository is enough. The other frameworks still come from public GitHub releases (FFmpeg from `0.42.0-drvolks.3`).
 
@@ -83,7 +83,7 @@ Add both products to your target:
 
 ```swift
 dependencies: [
-    .package(url: "gitea@gitea.drvolks.dev:drvolks/MPVKit.git", exact: "0.42.0-drvolks.4")
+    .package(url: "gitea@gitea.drvolks.dev:drvolks/MPVKit.git", exact: "0.42.0-drvolks.5")
 ],
 targets: [
     .target(
