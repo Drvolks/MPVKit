@@ -22,7 +22,8 @@ A new mpv VO (`vo=pixelbuffer`) that extracts decoded video frames as `CVPixelBu
 
 **How it works:**
 - The VO sits at the end of mpv's video pipeline, receiving perfectly timed frames with A/V sync already applied
-- For `hwdec=videotoolbox-copy`: hardware decode produces NV12 frames, the VO creates IOSurface-backed `CVPixelBuffer` copies
+- For `hwdec=videotoolbox`: the decoder's own `CVPixelBuffer` goes to the callback, without a copy
+- For `hwdec=videotoolbox-copy`: mpv copies each decoded frame to RAM, then the VO copies it into an IOSurface-backed `CVPixelBuffer`
 - For software decode: mpv auto-converts to NV12 (the VO only accepts NV12 and VIDEOTOOLBOX formats), then same IOSurface copy path
 - The Swift callback enqueues frames as `CMSampleBuffer` to `AVSampleBufferDisplayLayer`
 
@@ -39,6 +40,14 @@ A new mpv VO (`vo=pixelbuffer`) that extracts decoded video frames as `CVPixelBu
 **HDR10 static metadata** (patch `0009-vo-pixelbuffer-hdr-static-metadata.patch`):
 - PQ frames carry the file's mastering display (`kCVImageBufferMasteringDisplayColorVolumeKey`) and content light levels (`kCVImageBufferContentLightLevelInfoKey`), in the HEVC SEI byte layout. They reach the `CMVideoFormatDescription` and the TV, as with AVPlayer. Without them some TVs guess the content's brightness and show it too dark.
 - Values the file does not carry (zeros) are left out.
+
+**Zero-copy hardware decoding** (patch `0010-vo-pixelbuffer-zero-copy.patch`):
+- The VO gives mpv a VideoToolbox device, so `hwdec=auto-safe` picks `videotoolbox` instead of `videotoolbox-copy` and the CPU no longer copies every decoded frame. The converted subtitle image is also kept as long as it does not change, instead of being redrawn for each frame. For 4K HDR10 at 24 fps, the whole player goes from 13% to 4% of an M4 Max core, and from 29% to 6% while a PGS subtitle is shown.
+- Only 4:2:0 frames, in 8 and 10 bits, reach the callback as is. mpv still converts 4:2:2 and 4:4:4 to them in RAM, as in previous versions.
+- Filters still work, `deinterlace` included: mpv downloads the frames to RAM by itself when a filter needs it.
+- Frames keep the attachments set by VideoToolbox, including the pixel aspect ratio: with `videoGravity = .resizeAspect`, the layer gives anamorphic video its display shape. Frames decoded in software still carry no aspect ratio.
+- `auto-safe` tries `videotoolbox`, then `videotoolbox-copy`, then software. A stream VideoToolbox refuses (interlaced H.264 on some devices) now fails twice before software. With `vd-lavc-software-fallback` above 32, mpv does not decode the refused packets again, so playback starts one keyframe later: set `hwdec=videotoolbox` to go to software after the first refusal.
+- `hwdec=videotoolbox-copy` brings the previous behavior back.
 
 **Renewing HTTP headers on open streams** (FFmpeg patch `0001-http-header-override.patch`):
 - `av_http_set_header_override(name, value)` (in `libavformat/avio.h`) replaces a header's value from the next HTTP request on, in every request that already carries it, including streams that are already open. Requests without the header are left alone; `NULL` removes the override.
@@ -58,10 +67,12 @@ A Swift library that bridges `vo_pixelbuffer` to `AVSampleBufferDisplayLayer` an
 ### Swift Package Manager
 
 ```
-https://github.com/Drvolks/MPVKit.git
+gitea@gitea.drvolks.dev:drvolks/MPVKit.git
 ```
 
-Use an exact version, e.g. `0.42.0-drvolks.3` (mpv v0.42.0, FFmpeg n9.0.2).
+Use an exact version, e.g. `0.42.0-drvolks.4` (mpv v0.42.0, FFmpeg n9.0.2).
+
+Versions are published on Gitea since `0.42.0-drvolks.4`. Gitea asks for a login to download a release file, which every Mac that builds an app would need, so `Libmpv.xcframework` is committed in `Binaries/`: access to the repository is enough. The other frameworks still come from public GitHub releases (FFmpeg from `0.42.0-drvolks.3`).
 
 Notes for mpv 0.42:
 - `--tls-verify` is now on by default, but the gnutls build has no CA store on iOS/tvOS, so HTTPS streams fail unless you set `tls-verify=no` (or pass a CA bundle with `tls-ca-file`).
@@ -72,7 +83,7 @@ Add both products to your target:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Drvolks/MPVKit.git", exact: "0.42.0-drvolks.3")
+    .package(url: "gitea@gitea.drvolks.dev:drvolks/MPVKit.git", exact: "0.42.0-drvolks.4")
 ],
 targets: [
     .target(
@@ -103,7 +114,7 @@ bridge.attach()
 // 3. Create and configure mpv
 let mpv = mpv_create()
 mpv_set_option_string(mpv, "vo", "pixelbuffer")     // Use the pixelbuffer VO
-mpv_set_option_string(mpv, "hwdec", "auto-safe")     // Will pick videotoolbox-copy
+mpv_set_option_string(mpv, "hwdec", "auto-safe")     // Will pick videotoolbox (zero-copy)
 mpv_set_option_string(mpv, "hwdec-codecs", "h264,hevc,av1")
 mpv_initialize(mpv)
 
@@ -199,6 +210,8 @@ make help
 ```
 
 The build system applies patches from `Sources/BuildScripts/patch/libmpv/` to the cloned mpv source, including the `vo_pixelbuffer` patch, and from `Sources/BuildScripts/patch/FFmpeg/` to the cloned FFmpeg source.
+
+To release a new Libmpv, replace `Binaries/Libmpv.xcframework` with the content of `dist/release/Libmpv.xcframework.zip`. Commit it unzipped: git then stores only what changed (about 2.5 MB when only a patch changes, against 20 MB for a zip). Build from a folder in your home, not in `/tmp`: mpv compiles in the path of its global configuration folder (`…/etc/mpv`).
 
 ## About Metal Support
 

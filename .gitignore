@@ -118,6 +118,7 @@ temp/
 dist/
 *.log
 *.xcframework
+!/Binaries/*.xcframework
 Package.resolved
 buildServer.json
 .vscode
